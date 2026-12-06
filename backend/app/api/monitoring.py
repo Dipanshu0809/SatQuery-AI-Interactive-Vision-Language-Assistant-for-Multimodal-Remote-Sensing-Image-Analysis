@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.database.db import get_db
 from app.models.records import MonitoringTarget
 from app.schemas.live_schemas import MonitoringTargetCreate, MonitoringTargetResponse
-from app.services.monitoring_worker import _check_target
+from app.services.monitoring_worker import refresh_all_targets
 
 router=APIRouter()
 @router.post('/monitoring',response_model=MonitoringTargetResponse)
@@ -21,7 +21,6 @@ def delete_target(target_id:str,db:Session=Depends(get_db)):
 async def refresh_target(target_id:str,db:Session=Depends(get_db)):
     t=db.query(MonitoringTarget).filter(MonitoringTarget.id==target_id).first()
     if not t: raise HTTPException(404,'Monitoring target not found.')
-    # Same live checks as the background watcher, but only for this target.
-    status,details=await _check_target(t)
-    t.last_checked_at=datetime.now(timezone.utc); t.last_status=status; t.last_detail=details
-    db.commit(); db.refresh(t); return t
+    # Refresh only this target for fast response time.
+    await refresh_all_targets(target_id=target_id)
+    db.expire_all(); db.refresh(t); return t

@@ -9,8 +9,9 @@ class Settings(BaseSettings):
 
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-3.6-flash"
-    # Tried in order when the main model is overloaded or out of quota (comma separated).
-    gemini_fallback_models: str = "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash"
+    gemini_fallback_model: str = "gemini-2.5-flash"
+    groq_api_key: str | None = None
+    groq_model: str = "meta-llama/llama-4-scout-17b-16e-instruct"
     firms_api_key: str | None = None  # NASA FIRMS MAP_KEY — free, https://firms.modaps.eosdis.nasa.gov/api/
     nasa_api_key: str | None = None
     cdse_client_id: str | None = None

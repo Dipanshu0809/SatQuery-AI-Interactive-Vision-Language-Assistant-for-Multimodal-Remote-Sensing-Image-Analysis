@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Rocket, Loader2, CheckCircle2, XCircle, AlertTriangle, Sparkles, Download } from 'lucide-react';
+import { Rocket, Loader2, CheckCircle2, XCircle, Sparkles, Download } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { api, ApiError } from '@/services/api';
@@ -100,8 +100,6 @@ export default function MissionMode() {
                   >
                     {step.status === 'done' ? (
                       <CheckCircle2 size={15} className="mt-0.5 shrink-0" style={{ color: 'var(--color-vegetation)' }} />
-                    ) : step.status === 'warning' ? (
-                      <AlertTriangle size={15} className="mt-0.5 shrink-0" style={{ color: 'var(--color-amber)' }} />
                     ) : (
                       <XCircle size={15} className="mt-0.5 shrink-0" style={{ color: 'var(--color-alert)' }} />
                     )}
@@ -123,7 +121,9 @@ export default function MissionMode() {
                 )}
                 <div className="rounded-xl border p-5" style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}>
                   <h3 className="mb-2 text-sm font-medium">Investigation summary</h3>
-                  <p className="text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>{result.report.summary}</p>
+                  <p className="whitespace-pre-line text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                    {result.report.summary.replace(/\*\*(.*?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1')}
+                  </p>
                 </div>
                 <div className="rounded-xl border p-5" style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}>
                   <div className="flex items-center justify-between">
@@ -132,9 +132,7 @@ export default function MissionMode() {
                       className="rounded-full px-2.5 py-0.5 text-xs font-medium"
                       style={{ background: 'var(--surface-2)', color: PAGE_ACCENT.mission }}
                     >
-                      {result.report.change_index.score === null
-                        ? result.report.change_index.label
-                        : `${result.report.change_index.label} · ${result.report.change_index.score}/100`}
+                      {result.report.change_index.label} · {result.report.change_index.score}/100
                     </span>
                   </div>
                   <p className="mt-2 text-xs" style={{ color: 'var(--text-faint)' }}>{result.report.change_index.methodology}</p>

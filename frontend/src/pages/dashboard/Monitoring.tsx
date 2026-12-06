@@ -196,6 +196,42 @@ export default function Monitoring() {
                   ? `${t.last_status === 'alert' ? 'Alert' : 'Clear'} — checked ${new Date(t.last_checked_at).toLocaleString()}`
                   : 'Not checked yet'}
               </p>
+              {Array.isArray(t.last_detail) && t.last_detail.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {t.last_detail.map((item, idx) => {
+                    if (typeof item === 'string') {
+                      return (
+                        <span key={idx} className="rounded-md px-2 py-0.5 text-[11px]" style={{ background: 'var(--surface-2)', color: 'var(--text-muted)' }}>
+                          {item}
+                        </span>
+                      );
+                    }
+                    const d = item as Record<string, unknown>;
+                    if (d.type === 'fire') {
+                      const label = d.error
+                        ? 'Fire check unavailable'
+                        : `Fires within ${t.radius_km} km: ${d.count ?? 0}`;
+                      return (
+                        <span key={idx} className="rounded-md px-2 py-0.5 text-[11px]" style={{ background: 'var(--surface-2)', color: Number(d.count) > 0 ? 'var(--color-alert)' : 'var(--text-muted)' }}>
+                          {label}
+                        </span>
+                      );
+                    }
+                    if (d.type === 'sentinel2') {
+                      const indices = d.indices as Record<string, number> | undefined;
+                      const label = d.error || !indices
+                        ? 'Sentinel-2 unavailable'
+                        : `NDVI ${indices.mean_ndvi?.toFixed(2) ?? '—'} · NDWI ${indices.mean_ndwi?.toFixed(2) ?? '—'} · NDBI ${indices.mean_ndbi?.toFixed(2) ?? '—'}`;
+                      return (
+                        <span key={idx} className="rounded-md px-2 py-0.5 text-[11px]" style={{ background: 'var(--surface-2)', color: 'var(--text-muted)' }}>
+                          {label}
+                        </span>
+                      );
+                    }
+                    return null;
+                  })}
+                </div>
+              )}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               <button

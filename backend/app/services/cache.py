@@ -5,10 +5,12 @@ demo/portfolio deployment. Swap for Redis if this ever needs to scale
 across workers.
 """
 
-import asyncio
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
+
+logger = logging.getLogger("satquery.cache")
 
 
 @dataclass
@@ -21,14 +23,12 @@ class _Entry:
 class TTLCache:
     def __init__(self):
         self._store: dict[str, _Entry] = {}
-        self._inflight: dict[str, "asyncio.Future"] = {}
 
     def get(self, key: str) -> tuple[Any, float] | None:
         entry = self._store.get(key)
         if not entry:
             return None
         if time.time() > entry.expires_at:
-            del self._store[key]
             return None
         return entry.value, entry.fetched_at
 
@@ -41,25 +41,17 @@ class TTLCache:
         if cached is not None:
             value, fetched_at = cached
             return value, fetched_at, True
-        # If the same key is already being fetched, wait for that result instead of
-        # sending a duplicate request upstream (saves API quota).
-        pending = self._inflight.get(key)
-        if pending is not None:
-            value = await asyncio.shield(pending)
-            return value, time.time(), True
-        fut = asyncio.get_running_loop().create_future()
-        self._inflight[key] = fut
         try:
             value = await fetch_fn()
-        except BaseException as exc:
-            fut.set_exception(exc)
-            fut.exception()  # mark retrieved so asyncio does not warn
+            self.set(key, value, ttl_seconds)
+            return value, time.time(), False
+        except Exception as exc:
+            # If the upstream API briefly fails, serve the last-known-good real response if we have one.
+            stale = self._store.get(key)
+            if stale is not None:
+                logger.warning("Upstream fetch failed for %s (%s); serving stale cached response", key, exc)
+                return stale.value, stale.fetched_at, True
             raise
-        finally:
-            self._inflight.pop(key, None)
-        fut.set_result(value)
-        self.set(key, value, ttl_seconds)
-        return value, time.time(), False
 
 
 cache = TTLCache()

@@ -50,9 +50,9 @@ async def ask_satquery(
 
     try:
         gemini = GeminiService()
-        small = resize_for_model(img)
+        small = resize_for_model(img, max_dim=896)
         answer = await asyncio.to_thread(
-            gemini.ask_about_image, image_to_bytes(small), "image/jpeg", question.strip(), history_list[-10:]
+            gemini.ask_about_image, image_to_bytes(small), "image/jpeg", question, history_list
         )
     except GeminiUnavailableError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e

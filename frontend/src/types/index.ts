@@ -126,10 +126,9 @@ export interface WaterResult {
 }
 
 export interface ChangeIndexResult {
-  /** null when Sentinel-2 data could not be retrieved for this run */
-  score: number | null;
-  label: 'LOW' | 'MODERATE' | 'HIGH' | 'CRITICAL' | 'Not available';
-  components: Partial<{ vegetation: number; water: number; built_up: number; fire_activity: number }>;
+  score: number;
+  label: 'LOW' | 'MODERATE' | 'HIGH' | 'CRITICAL';
+  components: { vegetation: number; water: number; built_up: number; fire_activity: number };
   methodology: string;
 }
 
@@ -137,7 +136,7 @@ export interface ChangeIndexResult {
 
 export interface MissionStep {
   label: string;
-  status: 'done' | 'warning' | 'failed' | 'pending';
+  status: 'done' | 'failed' | 'pending';
   detail: string | null;
 }
 
@@ -181,7 +180,7 @@ export interface MonitoringTarget {
   watch_urban_expansion: boolean;
   last_checked_at: string | null;
   last_status: 'unchecked' | 'clear' | 'alert';
-  last_detail: string[] | null;
+  last_detail: Array<Record<string, unknown> | string> | null;
   created_at: string;
 }
 

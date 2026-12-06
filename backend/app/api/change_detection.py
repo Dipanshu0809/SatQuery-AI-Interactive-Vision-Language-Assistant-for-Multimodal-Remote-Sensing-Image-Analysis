@@ -58,20 +58,20 @@ async def run_change_detection(
     is_demo = False
     try:
         gemini = GeminiService()
-        small_a = resize_for_model(img_a); small_b = resize_for_model(img_b)
+        small_a = resize_for_model(img_a, max_dim=896)
+        small_b = resize_for_model(img_b, max_dim=896)
         narrative = await asyncio.to_thread(
-            gemini.summarize_changes, image_to_bytes(small_a), "image/jpeg", image_to_bytes(small_b), "image/jpeg"
+            gemini.summarize_changes,
+            image_to_bytes(small_a),
+            "image/jpeg",
+            image_to_bytes(small_b),
+            "image/jpeg",
         )
-        summary = narrative.get("summary") or ""
+        summary = narrative["summary"]
         if narrative.get("changed_regions"):
             changed_regions = narrative["changed_regions"]
     except GeminiUnavailableError as e:
-        # The change percentage and heatmap are computed locally, so the feature still works.
-        logger.warning("Gemini unavailable for /change-detection, returning CV-only result: %s", e)
-        summary = (
-            f"Pixel comparison found {cv_result['change_percentage']:.1f}% of the area changed between Image A and Image B "
-            f"(see the heatmap). AI narrative unavailable right now: {e}"
-        )
+        raise HTTPException(status_code=503, detail=str(e)) from e
 
     record = Analysis(
         filename=f"{image_a.filename or 'image_a'} vs {image_b.filename or 'image_b'}",

@@ -97,7 +97,9 @@ export default function EarthAnalyst() {
             )}
             <div className="rounded-xl border p-5" style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}>
               <h3 className="mb-2 text-sm font-medium">Analysis</h3>
-              <p className="text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>{result.summary}</p>
+              <p className="whitespace-pre-line text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                {result.summary.replace(/\*\*(.*?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1')}
+              </p>
             </div>
 
             <button
@@ -112,7 +114,7 @@ export default function EarthAnalyst() {
             {showEvidence && (
               <div className="rounded-xl border p-4 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}>
                 <p className="mb-1"><strong>Nearby active fires (150km):</strong> {result.evidence.nearby_fires.length} — {result.evidence.fire_source}</p>
-                <p className="mb-1"><strong>Weather:</strong> {result.evidence.weather.condition ?? '—'}{result.evidence.weather.temperature_c != null ? `, ${result.evidence.weather.temperature_c}°C` : ''} — {result.evidence.weather_source}</p>
+                <p className="mb-1"><strong>Weather:</strong> {result.evidence.weather.condition}, {result.evidence.weather.temperature_c}°C — {result.evidence.weather_source}</p>
                 <p style={{ color: 'var(--text-faint)' }}>This is the complete evidence set Gemini was given — it was instructed not to add anything beyond it.</p>
               </div>
             )}

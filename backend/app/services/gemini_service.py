@@ -1,81 +1,63 @@
 """
-GeminiService — the only module that talks to the Gemini API.
+GeminiService — primary AI module with automatic retry, Gemini model fallback,
+and optional Groq multimodal failover.
 
-The API key is read from the backend .env (GEMINI_API_KEY) and is never
-exposed to the frontend.
-
-Reliability (fixes "503 UNAVAILABLE: This model is currently experiencing high
-demand" and 429 quota errors):
-- A chain of models is tried in order: GEMINI_MODEL first, then
-  GEMINI_FALLBACK_MODELS. Each model has its own free-tier quota, so when one
-  is overloaded or rate-limited the next one answers.
-- Overloaded / rate-limited models are put on a short cool-down so the next
-  requests skip them immediately instead of waiting for another failure.
-- Identical requests (same prompt + same image) are answered from a cache for
-  up to an hour, so repeated clicks do not spend quota.
-- Large images are downscaled before upload (fewer input tokens, faster calls).
-- Invalid key / bad request errors are reported clearly and not retried.
+API keys are read from backend .env (GEMINI_API_KEY, GROQ_API_KEY) and are
+never exposed to the frontend.
 """
 
-import io
+import base64
+from dataclasses import dataclass
+import hashlib
 import json
 import logging
-import re
-import threading
 import time
-from functools import lru_cache
+
+import httpx
 
 from app.config import get_settings
-from app.services.resilience import MemoCache, make_key
 
 logger = logging.getLogger("satquery.gemini")
 
-DEFAULT_FALLBACK_MODELS = "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash"
-REQUEST_TIMEOUT_S = 60          # per model attempt
-TOTAL_BUDGET_S = 150            # whole fallback chain
-MAX_IMAGE_SIDE = 1600           # px; larger uploads are downscaled before sending
-RESPONSE_TTL_S = 60 * 60
+_AI_CACHE: dict[str, tuple[str, float]] = {}
+_AI_CACHE_TTL_S = 900  # 15 minutes
+_MODEL_COOLDOWNS: dict[str, float] = {}
+_COOLDOWN_S = 60
 
-_RESPONSE_CACHE = MemoCache(max_items=200)
-_cooldown_until: dict[str, float] = {}
-_retired_models: set[str] = set()
-_state_lock = threading.Lock()
-
-
-ANALYSIS_PROMPT = """You are a remote sensing analyst AI. Analyze this satellite/aerial image.
+ANALYSIS_PROMPT = """You are an expert remote sensing analyst AI. Carefully inspect this satellite/aerial image.
 
 Respond ONLY with valid JSON (no markdown fences, no commentary) in this exact shape:
 {
-  "summary": "2-4 sentence plain-language summary of what the image shows",
+  "summary": "2-4 sentence clear, accurate summary covering terrain, dominant land cover, water/coastal features, urban/road networks, and any notable patterns",
   "land_cover": {
     "vegetation": <0-100 or null if you cannot estimate reliably>,
     "water": <0-100 or null>,
     "built_up": <0-100 or null>,
     "bare_land": <0-100 or null>
   },
-  "observations": ["short factual observation", "..."],
+  "observations": ["specific, visually grounded observation (e.g. spatial layout, infrastructure, water clarity, vegetation density, cloud/haze)", "..."],
   "confidence": <0.0-1.0, your confidence in this analysis>
 }
 
 Rules:
 - If you cannot reliably estimate land-cover percentages, set them to null rather than guessing.
-- Only include observations that are visually grounded in the image.
+- Only include observations that are clearly visible in the image.
 - Do not fabricate precise numbers you cannot support.
 """
 
-ASK_SYSTEM_PROMPT = """You are SatQuery AI, a remote sensing assistant. Answer questions about the
-provided satellite/aerial image accurately and concisely, in plain language a
-non-expert can follow. If something can't be determined from the image, say so
-directly instead of guessing. Keep answers focused and under 150 words unless
-the question needs more detail."""
+ASK_SYSTEM_PROMPT = """You are SatQuery AI, an expert remote sensing assistant. Answer questions about the
+provided satellite/aerial image accurately, specifically, and concisely in plain language.
+Reference visible spatial locations (e.g., upper-left, center, coastline, road network) when helpful.
+If something cannot be determined from the image, say so directly instead of guessing.
+Keep answers focused and under 150 words unless the question needs more detail."""
 
-CHANGE_PROMPT = """You are a remote sensing analyst AI comparing two satellite images of the same
+CHANGE_PROMPT = """You are an expert remote sensing analyst AI comparing two satellite/aerial images of the same
 location taken at different times (Image A = earlier, Image B = later).
 
 Respond ONLY with valid JSON (no markdown fences, no commentary) in this exact shape:
 {
-  "summary": "2-4 sentence plain-language summary of what changed",
-  "changed_regions": ["short description of a changed area", "..."],
+  "summary": "2-4 sentence clear summary of the most significant visual changes between Image A and Image B",
+  "changed_regions": ["specific changed area or feature (e.g. urban expansion, vegetation loss/gain, water level shift, cloud cover difference)", "..."],
   "confidence": <0.0-1.0>
 }
 
@@ -84,157 +66,170 @@ fabricate a numeric change percentage — that is computed separately by the
 image-processing pipeline, not by you."""
 
 
+@dataclass
+class _ImagePart:
+    data: bytes
+    mime_type: str
+
+
 class GeminiUnavailableError(Exception):
-    """Raised when Gemini is not configured, or no model could answer."""
+    """Raised when all configured AI providers are unavailable or fail."""
 
 
-@lru_cache(maxsize=2)
-def _client_for(api_key: str):
-    from google import genai
-    from google.genai import types
-
-    return genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(
-            timeout=REQUEST_TIMEOUT_S * 1000,
-            retry_options=types.HttpRetryOptions(attempts=1),  # we handle retries ourselves
-        ),
-    )
-
-
-def _retry_delay_seconds(exc: Exception, default: float) -> float:
-    """Read Google's suggested retryDelay (e.g. '17s') from a 429 response."""
-    match = re.search(r"retry(?:Delay| in)['\"]?[:\s]*['\"]?(\d+(?:\.\d+)?)s", str(exc))
-    return min(float(match.group(1)), 300.0) if match else default
-
-
-def _classify(exc: Exception) -> tuple[str, float]:
-    """Return (kind, cooldown_seconds). kind is one of
-    busy | quota | retired | auth | bad_request | network."""
-    try:
-        from google.genai import errors as genai_errors
-    except ImportError:  # pragma: no cover
-        genai_errors = None
-    if genai_errors is not None and isinstance(exc, genai_errors.APIError):
-        code = int(getattr(exc, "code", 0) or 0)
-        text = f"{getattr(exc, 'status', '')} {getattr(exc, 'message', '')}".lower()
-        if code == 429:
-            return "quota", _retry_delay_seconds(exc, 60.0)
-        if code == 404 or "not found" in text or "not supported" in text:
-            return "retired", 0.0
-        if code in (401, 403) or "api key" in text or "permission" in text:
-            return "auth", 0.0
-        if code == 400:
-            return "bad_request", 0.0
-        if code >= 500:
-            return "busy", 45.0
-        return "busy", 20.0
-    # Timeouts, connection resets, DNS failures...
-    return "network", 15.0
+def _is_transient_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    return any(code in msg for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "TIMEOUT"))
 
 
 class GeminiService:
     def __init__(self):
         settings = get_settings()
-        if not settings.gemini_api_key:
-            raise GeminiUnavailableError(
-                "GEMINI_API_KEY is not configured. Add it to backend/.env (or the Render environment) and restart the backend."
-            )
-        try:
-            import google.genai  # noqa: F401
-        except ImportError as e:
-            raise GeminiUnavailableError("google-genai package is not installed (pip install -r requirements.txt).") from e
+        self._gemini_api_key = settings.gemini_api_key
+        self._model = getattr(settings, "gemini_model", None) or "gemini-3.6-flash"
+        self._fallback_model = getattr(settings, "gemini_fallback_model", None) or "gemini-2.5-flash"
+        self._groq_api_key = getattr(settings, "groq_api_key", None)
+        self._groq_model = getattr(settings, "groq_model", None) or "meta-llama/llama-4-scout-17b-16e-instruct"
 
-        self._client = _client_for(settings.gemini_api_key)
-        primary = (getattr(settings, "gemini_model", None) or "gemini-3.6-flash").strip()
-        fallbacks = getattr(settings, "gemini_fallback_models", None)
-        if fallbacks is None:
-            fallbacks = DEFAULT_FALLBACK_MODELS
-        chain = [primary] + [m.strip() for m in str(fallbacks).split(",") if m.strip()]
-        self._models = list(dict.fromkeys(chain))  # de-duplicate, keep order
-        self._model = primary
-        self.last_model_used: str | None = None
+        if not self._gemini_api_key and not self._groq_api_key:
+            raise GeminiUnavailableError("GEMINI_API_KEY is not configured.")
+
+        self._client = None
+        if self._gemini_api_key:
+            try:
+                from google import genai
+            except ImportError as e:
+                if not self._groq_api_key:
+                    raise GeminiUnavailableError(
+                        "google-genai package is not installed."
+                    ) from e
+            else:
+                self._client = genai.Client(api_key=self._gemini_api_key)
 
     # ---- internal helpers -------------------------------------------------
 
-    def _ordered_models(self) -> list[str]:
-        """Models not retired; ones on cool-down go to the back of the queue."""
-        now = time.time()
-        with _state_lock:
-            alive = [m for m in self._models if m not in _retired_models]
-            ready = [m for m in alive if _cooldown_until.get(m, 0) <= now]
-            cooling = sorted((m for m in alive if m not in ready), key=lambda m: _cooldown_until.get(m, 0))
-        return ready + cooling
+    def _to_gemini_parts(self, parts: list) -> list:
+        from google.genai import types
 
-    def _generate(self, parts: list, timeout_s: int = REQUEST_TIMEOUT_S, cache_ttl: float = RESPONSE_TTL_S) -> str:
-        cache_key = make_key("gemini", [self._part_fingerprint(p) for p in parts])
-        cached = _RESPONSE_CACHE.get(cache_key) if cache_ttl > 0 else None
-        if cached is not None:
-            self.last_model_used = "cache"
-            return cached
+        converted = []
+        for part in parts:
+            if isinstance(part, _ImagePart):
+                converted.append(types.Part.from_bytes(data=part.data, mime_type=part.mime_type))
+            else:
+                converted.append(part)
+        return converted
 
-        started = time.time()
-        failures: list[str] = []
-        kinds: set[str] = set()
-        for model in self._ordered_models():
-            if time.time() - started > TOTAL_BUDGET_S:
-                break
-            try:
-                response = self._client.models.generate_content(model=model, contents=parts)
-                text = getattr(response, "text", None)
-                if not text:
-                    # Usually a safety block or an empty candidate; another model may answer.
-                    failures.append(f"{model}: empty response")
-                    kinds.add("empty")
-                    continue
-            except Exception as e:  # noqa: BLE001
-                kind, cooldown = _classify(e)
-                kinds.add(kind)
-                failures.append(f"{model}: {kind} ({str(e)[:160]})")
-                if kind == "auth":
-                    raise GeminiUnavailableError(
-                        "Gemini rejected the API key (invalid, expired or not enabled). "
-                        "Create a new key at https://aistudio.google.com/apikey and update GEMINI_API_KEY."
-                    ) from e
-                if kind == "bad_request":
-                    raise GeminiUnavailableError(f"Gemini could not process this request: {getattr(e, 'message', str(e))[:300]}") from e
-                with _state_lock:
-                    if kind == "retired":
-                        _retired_models.add(model)
-                    elif cooldown:
-                        _cooldown_until[model] = time.time() + cooldown
-                logger.warning("Gemini model %s failed (%s); trying the next model", model, kind)
-                time.sleep(0.4)
-                continue
-
-            if model != self._model:
-                logger.info("Gemini answered with fallback model %s", model)
-            self.last_model_used = model
-            if cache_ttl > 0:
-                _RESPONSE_CACHE.set(cache_key, text, cache_ttl)
-            return text
-
-        logger.error("All Gemini models failed: %s", " | ".join(failures) or "no models configured")
-        if kinds and kinds <= {"quota"}:
-            raise GeminiUnavailableError(
-                "Gemini free-tier quota is used up on every configured model. Wait a minute (per-minute limit) "
-                "or until tomorrow (daily limit), or set a different GEMINI_API_KEY."
-            )
-        if kinds == {"empty"}:
-            raise GeminiUnavailableError("Gemini returned an empty answer (the request may have been blocked by its safety filter).")
-        raise GeminiUnavailableError(
-            "Gemini AI is temporarily overloaded (high demand on Google's side) and every fallback model was busy. "
-            "Please try again in a minute."
+    def _generate_gemini(self, model: str, parts: list) -> str:
+        gemini_parts = self._to_gemini_parts(parts)
+        response = self._client.models.generate_content(
+            model=model,
+            contents=gemini_parts,
         )
+        text = getattr(response, "text", None)
+        if not text:
+            raise GeminiUnavailableError("Gemini returned an empty response.")
+        return text
+
+    def _generate_groq(self, parts: list, timeout_s: int = 45) -> str:
+        content = []
+        for part in parts:
+            if isinstance(part, _ImagePart):
+                b64 = base64.b64encode(part.data).decode("ascii")
+                content.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{part.mime_type};base64,{b64}"},
+                })
+            else:
+                content.append({"type": "text", "text": str(part)})
+
+        last_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                resp = httpx.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self._groq_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": self._groq_model,
+                        "messages": [{"role": "user", "content": content}],
+                        "temperature": 0.3,
+                    },
+                    timeout=float(timeout_s),
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                text = data["choices"][0]["message"]["content"]
+                if not text:
+                    raise GeminiUnavailableError("Groq returned an empty response.")
+                return text
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                logger.warning("Groq failover failed (attempt %d): %s", attempt + 1, e)
+                if attempt == 0 and _is_transient_error(e):
+                    time.sleep(0.8)
+                    continue
+                break
+
+        logger.exception("Groq failover request failed")
+        raise GeminiUnavailableError(f"Groq failover failed: {last_err}") from last_err
 
     @staticmethod
-    def _part_fingerprint(part):
-        if isinstance(part, str):
-            return part
-        inline = getattr(part, "inline_data", None)
-        if inline is not None and getattr(inline, "data", None) is not None:
-            return {"mime": inline.mime_type, "bytes": make_key(inline.data)}
-        return repr(part)
+    def _cache_key(parts: list) -> str:
+        h = hashlib.sha256()
+        for part in parts:
+            if isinstance(part, _ImagePart):
+                h.update(part.mime_type.encode("utf-8"))
+                h.update(part.data)
+            else:
+                h.update(str(part).encode("utf-8"))
+        return h.hexdigest()
+
+    def _generate(self, parts: list, timeout_s: int = 45) -> str:
+        key = self._cache_key(parts)
+        now = time.time()
+        cached = _AI_CACHE.get(key)
+        if cached and now < cached[1]:
+            return cached[0]
+
+        last_error: Exception | None = None
+
+        if self._client is not None:
+            models_to_try = [self._model]
+            if self._fallback_model and self._fallback_model != self._model:
+                models_to_try.append(self._fallback_model)
+
+            # Prefer models not currently on cooldown; still try all if all are cooling down.
+            ready = [m for m in models_to_try if now >= _MODEL_COOLDOWNS.get(m, 0)]
+            ordered_models = ready + [m for m in models_to_try if m not in ready]
+
+            for model in ordered_models:
+                for attempt in range(2):
+                    try:
+                        text = self._generate_gemini(model, parts)
+                        if len(_AI_CACHE) >= 100:
+                            _AI_CACHE.clear()
+                        _AI_CACHE[key] = (text, time.time() + _AI_CACHE_TTL_S)
+                        return text
+                    except Exception as e:  # noqa: BLE001
+                        last_error = e
+                        logger.warning("Gemini model %s failed (attempt %d): %s", model, attempt + 1, e)
+                        if _is_transient_error(e):
+                            _MODEL_COOLDOWNS[model] = time.time() + _COOLDOWN_S
+                        if attempt == 0 and _is_transient_error(e):
+                            time.sleep(0.8)
+                            continue
+                        break
+
+        if self._groq_api_key:
+            logger.warning("Failing over to Groq (%s) after Gemini error: %s", self._groq_model, last_error)
+            text = self._generate_groq(parts, timeout_s=timeout_s)
+            if len(_AI_CACHE) >= 100:
+                _AI_CACHE.clear()
+            _AI_CACHE[key] = (text, time.time() + _AI_CACHE_TTL_S)
+            return text
+
+        raise GeminiUnavailableError(f"Gemini request failed: {last_error}") from last_error
 
     @staticmethod
     def _parse_json(text: str) -> dict:
@@ -245,43 +240,14 @@ class GeminiService:
                 cleaned = cleaned[4:]
         try:
             return json.loads(cleaned)
-        except json.JSONDecodeError:
-            pass
-        # Some models wrap the JSON in prose: take the outermost {...} block.
-        start, end = cleaned.find("{"), cleaned.rfind("}")
-        try:
-            if start != -1 and end > start:
-                return json.loads(cleaned[start:end + 1])
-            raise json.JSONDecodeError("no object", cleaned, 0)
         except json.JSONDecodeError as e:
             raise GeminiUnavailableError(
                 "Gemini returned a response that could not be parsed as JSON."
             ) from e
 
     @staticmethod
-    def _shrink(image_bytes: bytes, mime_type: str) -> tuple[bytes, str]:
-        """Downscale very large images: fewer tokens, faster uploads, same insight."""
-        try:
-            from PIL import Image
-
-            img = Image.open(io.BytesIO(image_bytes))
-            if max(img.size) <= MAX_IMAGE_SIDE and len(image_bytes) <= 4 * 1024 * 1024:
-                return image_bytes, mime_type
-            img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
-            if img.mode not in ("RGB", "L"):
-                img = img.convert("RGB")
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=90)
-            return buf.getvalue(), "image/jpeg"
-        except Exception:  # noqa: BLE001 - send the original if Pillow cannot read it
-            return image_bytes, mime_type
-
-    @classmethod
-    def _image_part(cls, image_bytes: bytes, mime_type: str):
-        from google.genai import types
-
-        data, mime = cls._shrink(image_bytes, mime_type or "image/png")
-        return types.Part.from_bytes(data=data, mime_type=mime)
+    def _image_part(image_bytes: bytes, mime_type: str) -> _ImagePart:
+        return _ImagePart(data=image_bytes, mime_type=mime_type)
 
     # ---- public API ---------------------------------------------------
 
@@ -306,7 +272,7 @@ class GeminiService:
             transcript = "\n".join(f"{h['role']}: {h['content']}" for h in history)
             parts.append(f"Conversation so far:\n{transcript}")
         parts.append(f"Question: {question}")
-        return self._generate(parts, cache_ttl=10 * 60).strip()
+        return self._generate(parts).strip()
 
     def summarize_changes(
         self, image_a_bytes: bytes, mime_a: str, image_b_bytes: bytes, mime_b: str

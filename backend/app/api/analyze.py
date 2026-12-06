@@ -50,18 +50,15 @@ async def analyze_image(
     cv_metrics["overlay_url"] = f"/uploads/{cv_overlay_name}"
     try:
         gemini = GeminiService()
-        small = resize_for_model(img)
+        small = resize_for_model(img, max_dim=896)
         from app.services.image_processing import image_to_bytes
-        # Run the blocking Gemini call in a worker thread so other requests keep flowing.
         result = await asyncio.to_thread(gemini.analyze_image, image_to_bytes(small), "image/jpeg")
-        result["observations"] = list(result.get("observations") or [])
+        result["observations"] = list(result.get("observations", []))
         result["observations"].append(f"Computer vision scene profile: {cv_metrics['scene_profile']}")
-        if not result.get("land_cover") or not any(v is not None for v in result["land_cover"].values()):
+        if not result.get("land_cover"):
             result["land_cover"] = land_cover_fallback
     except GeminiUnavailableError as e:
-        # Gemini is busy / out of quota: still return the real computer-vision analysis.
-        logger.warning("Gemini unavailable for /analyze, returning CV-only result: %s", e)
-        result = _cv_only_result(land_cover_fallback, cv_metrics, str(e))
+        raise HTTPException(status_code=503, detail=str(e)) from e
 
     record = Analysis(
         filename=file.filename or "upload",
@@ -91,25 +88,3 @@ async def analyze_image(
         created_at=record.created_at,
         cv_metrics=cv_metrics,
     )
-
-
-def _cv_only_result(land_cover: dict, cv: dict, reason: str) -> dict:
-    """Deterministic analysis from the OpenCV pipeline, used when Gemini cannot answer."""
-    ranked = sorted(((v or 0, k.replace("_", " ")) for k, v in land_cover.items()), reverse=True)
-    dominant = ", ".join(f"{name} ~{pct:.0f}%" for pct, name in ranked[:2] if pct > 0) or "no dominant class"
-    summary = (
-        f"Computer-vision analysis: the image ({cv['image_width']}x{cv['image_height']} px) looks like a "
-        f"{cv['scene_profile']} scene. Estimated cover: {dominant}. "
-        f"{cv['candidate_count']} candidate regions were detected (edge density {cv['edge_density_pct']}%)."
-    )
-    return {
-        "summary": summary,
-        "land_cover": land_cover,
-        "observations": [
-            f"AI narrative unavailable right now: {reason}",
-            "Showing the computer-vision (OpenCV colour/edge) results instead; run the analysis again later for the Gemini description.",
-            f"Brightness {cv['brightness']}, contrast {cv['contrast']}, edge density {cv['edge_density_pct']}%.",
-            f"Computer vision scene profile: {cv['scene_profile']}",
-        ],
-        "confidence": None,
-    }

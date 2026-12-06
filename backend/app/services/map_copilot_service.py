@@ -10,9 +10,9 @@ SQL, or shell commands.
 
 import json
 import logging
-import re  # noqa: F401
+import re
 
-from app.config import get_settings  # noqa: F401
+from app.config import get_settings
 from app.services.gemini_service import GeminiService, GeminiUnavailableError
 
 logger = logging.getLogger("satquery.map_copilot")
@@ -58,9 +58,6 @@ def _validate(command: dict) -> dict:
 
     location_name = (command.get("location") or "").strip().lower()
     coords = KNOWN_LOCATIONS.get(location_name)
-    if coords is None and location_name:
-        # "Mumbai, India" -> "mumbai"
-        coords = next((c for name, c in KNOWN_LOCATIONS.items() if name in location_name), None)
 
     return {
         "action": action,
@@ -72,53 +69,15 @@ def _validate(command: dict) -> dict:
     }
 
 
-LAYER_WORDS = {
-    "active_fires": ("fire", "wildfire", "burn", "hotspot"),
-    "weather": ("weather", "temperature", "rain", "wind", "cloud"),
-    "vegetation": ("vegetation", "ndvi", "green", "forest", "crop", "plant"),
-    "water": ("water", "ndwi", "flood", "river", "lake"),
-}
-
-
-def _rule_based_command(text: str) -> dict:
-    """Keyword parser used when Gemini is busy, so simple commands keep working."""
-    t = text.lower()
-    layer = next((name for name, words in LAYER_WORDS.items() if any(w in t for w in words)), None)
-    place = next((name for name in KNOWN_LOCATIONS if name in t), None)
-    if layer and any(w in t for w in ("hide", "remove", "turn off", "disable")):
-        action = "hide_layer"
-    elif any(w in t for w in ("analy", "investigat", "what is happening", "what's happening", "report")) and place:
-        action = "analyze_location"
-    elif layer:
-        action = "show_layer"
-    elif place:
-        action = "zoom_to"
-    else:
-        action = "unknown"
-    explanation = {
-        "show_layer": f"Showing the {(layer or '').replace('_', ' ')} layer" + (f" around {place.title()}" if place else "") + ".",
-        "hide_layer": f"Hiding the {(layer or '').replace('_', ' ')} layer.",
-        "zoom_to": f"Zooming to {place.title() if place else ''}.",
-        "analyze_location": f"Analyzing {place.title() if place else ''} with live evidence.",
-        "unknown": "Try e.g. 'show fires near Delhi' or 'zoom to Mumbai' (AI parsing is busy right now).",
-    }[action]
-    return {"action": action, "layer": layer, "location": place.title() if place else None,
-            "explanation": explanation + " (quick parser - Gemini was busy)"}
-
-
 def parse_command(text: str) -> dict:
+    settings = get_settings()
+    if not settings.gemini_api_key and not settings.groq_api_key:
+        raise GeminiUnavailableError("GEMINI_API_KEY or GROQ_API_KEY is required for AI Map Copilot.")
+    gemini = GeminiService()
+    raw = gemini.generate_text([COPILOT_PROMPT, f"User instruction: {text}"])
+    cleaned = re.sub(r"^```(json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
     try:
-        gemini = GeminiService()
-        raw = gemini.generate_text([COPILOT_PROMPT, f"User instruction: {text}"])
-        parsed = GeminiService._parse_json(raw)
-    except GeminiUnavailableError as e:
-        logger.warning("Gemini unavailable for Map Copilot, using rule-based parser: %s", e)
-        parsed = _rule_based_command(text)
-    command = _validate(parsed)
-    # If the user named a place we know but Gemini left it out, keep the coordinates.
-    if command["latitude"] is None:
-        place = next((name for name in KNOWN_LOCATIONS if name in text.lower()), None)
-        if place and command["action"] in ("zoom_to", "analyze_location", "show_layer"):
-            command.update(location_name=command["location_name"] or place.title(),
-                           latitude=KNOWN_LOCATIONS[place][0], longitude=KNOWN_LOCATIONS[place][1])
-    return {**command, "is_demo": False}
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as e:
+        raise GeminiUnavailableError("Gemini returned invalid map command JSON.") from e
+    return {**_validate(parsed), "is_demo": False}
