@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.6-flash"
     gemini_fallback_model: str = "gemini-2.5-flash"
     groq_api_key: str | None = None
-    groq_model: str = "meta-llama/llama-4-scout-17b-16e-instruct"
+    groq_model: str = "qwen/qwen3.8-27b"
     firms_api_key: str | None = None  # NASA FIRMS MAP_KEY — free, https://firms.modaps.eosdis.nasa.gov/api/
     nasa_api_key: str | None = None
     cdse_client_id: str | None = None

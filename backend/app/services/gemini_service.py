@@ -88,7 +88,7 @@ class GeminiService:
         self._model = getattr(settings, "gemini_model", None) or "gemini-3.6-flash"
         self._fallback_model = getattr(settings, "gemini_fallback_model", None) or "gemini-2.5-flash"
         self._groq_api_key = getattr(settings, "groq_api_key", None)
-        self._groq_model = getattr(settings, "groq_model", None) or "meta-llama/llama-4-scout-17b-16e-instruct"
+        self._groq_model = getattr(settings, "groq_model", None) or "qwen/qwen3.8-27b"
 
         if not self._gemini_api_key and not self._groq_api_key:
             raise GeminiUnavailableError("GEMINI_API_KEY is not configured.")
@@ -130,46 +130,56 @@ class GeminiService:
         return text
 
     def _generate_groq(self, parts: list, timeout_s: int = 45) -> str:
-        content = []
-        for part in parts:
-            if isinstance(part, _ImagePart):
-                b64 = base64.b64encode(part.data).decode("ascii")
-                content.append({
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{part.mime_type};base64,{b64}"},
-                })
-            else:
-                content.append({"type": "text", "text": str(part)})
+        has_image = any(isinstance(p, _ImagePart) for p in parts)
+        if has_image:
+            content: list | str = []
+            for part in parts:
+                if isinstance(part, _ImagePart):
+                    b64 = base64.b64encode(part.data).decode("ascii")
+                    content.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{part.mime_type};base64,{b64}"},
+                    })
+                else:
+                    content.append({"type": "text", "text": str(part)})
+        else:
+            content = "\n\n".join(str(p) for p in parts)
+
+        groq_models = []
+        for m in (self._groq_model, "qwen/qwen3.8-27b", "openai/gpt-oss-120b"):
+            if m and m not in groq_models:
+                groq_models.append(m)
 
         last_err: Exception | None = None
-        for attempt in range(2):
-            try:
-                resp = httpx.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self._groq_api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": self._groq_model,
-                        "messages": [{"role": "user", "content": content}],
-                        "temperature": 0.3,
-                    },
-                    timeout=float(timeout_s),
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                text = data["choices"][0]["message"]["content"]
-                if not text:
-                    raise GeminiUnavailableError("Groq returned an empty response.")
-                return text
-            except Exception as e:  # noqa: BLE001
-                last_err = e
-                logger.warning("Groq failover failed (attempt %d): %s", attempt + 1, e)
-                if attempt == 0 and _is_transient_error(e):
-                    time.sleep(0.8)
-                    continue
-                break
+        for model_id in groq_models:
+            for attempt in range(2):
+                try:
+                    resp = httpx.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {self._groq_api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": model_id,
+                            "messages": [{"role": "user", "content": content}],
+                            "temperature": 0.3,
+                        },
+                        timeout=float(timeout_s),
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    text = data["choices"][0]["message"]["content"]
+                    if not text:
+                        raise GeminiUnavailableError("Groq returned an empty response.")
+                    return text
+                except Exception as e:  # noqa: BLE001
+                    last_err = e
+                    logger.warning("Groq model %s failed (attempt %d): %s", model_id, attempt + 1, e)
+                    if attempt == 0 and _is_transient_error(e):
+                        time.sleep(0.8)
+                        continue
+                    break
 
         logger.exception("Groq failover request failed")
         raise GeminiUnavailableError(f"Groq failover failed: {last_err}") from last_err
