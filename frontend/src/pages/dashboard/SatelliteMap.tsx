@@ -19,20 +19,18 @@ function ClickHandler({ onPick }: { onPick: (lat: number, lon: number) => void }
 
 export default function SatelliteMap() {
   const [selected, setSelected] = useState<{ lat: number; lon: number } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedField, setCopiedField] = useState<'lat' | 'lon' | 'both' | null>(null);
 
   const handlePick = (lat: number, lon: number) => {
     setSelected({ lat, lon });
-    setCopied(false);
+    setCopiedField(null);
   };
 
-  const copyCoords = async () => {
-    if (!selected) return;
-    const text = `${selected.lat.toFixed(5)}, ${selected.lon.toFixed(5)}`;
+  const copyText = async (field: 'lat' | 'lon' | 'both', text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      setCopiedField(field);
+      setTimeout(() => setCopiedField(null), 1800);
     } catch {
       // Fallback ignored if clipboard permission denied
     }
@@ -61,25 +59,47 @@ export default function SatelliteMap() {
             className="absolute right-4 bottom-4 z-[1000] w-76 rounded-xl border p-4 shadow-lg"
             style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
           >
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2.5 flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-medium">
                 <MapPin size={14} style={{ color: 'var(--accent)' }} />
                 Selected location
               </div>
               <button
                 type="button"
-                onClick={copyCoords}
-                className="flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium"
-                style={{ borderColor: 'var(--border)', background: 'var(--surface-2)', color: copied ? 'var(--color-vegetation)' : 'var(--text)' }}
+                onClick={() => copyText('both', `${selected.lat.toFixed(5)}, ${selected.lon.toFixed(5)}`)}
+                className="flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px]"
+                style={{ borderColor: 'var(--border)', background: 'var(--surface-2)', color: copiedField === 'both' ? 'var(--color-vegetation)' : 'var(--text-muted)' }}
               >
-                {copied ? <Check size={12} /> : <Copy size={12} />}
-                {copied ? 'Copied' : 'Copy'}
+                {copiedField === 'both' ? <Check size={11} /> : <Copy size={11} />}
+                {copiedField === 'both' ? 'Copied' : 'Copy both'}
               </button>
             </div>
 
-            <div className="space-y-1 rounded-lg border px-3 py-2 text-xs select-all" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)', fontFamily: 'var(--font-data)' }}>
-              <div>Lat: {selected.lat.toFixed(5)}</div>
-              <div>Lon: {selected.lon.toFixed(5)}</div>
+            <div className="space-y-1.5 text-xs" style={{ fontFamily: 'var(--font-data)' }}>
+              <div className="flex items-center justify-between rounded-lg border px-3 py-1.5" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}>
+                <span className="select-all">Lat: {selected.lat.toFixed(5)}</span>
+                <button
+                  type="button"
+                  onClick={() => copyText('lat', selected.lat.toFixed(5))}
+                  className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium"
+                  style={{ color: copiedField === 'lat' ? 'var(--color-vegetation)' : 'var(--accent)' }}
+                >
+                  {copiedField === 'lat' ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedField === 'lat' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <div className="flex items-center justify-between rounded-lg border px-3 py-1.5" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}>
+                <span className="select-all">Lon: {selected.lon.toFixed(5)}</span>
+                <button
+                  type="button"
+                  onClick={() => copyText('lon', selected.lon.toFixed(5))}
+                  className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium"
+                  style={{ color: copiedField === 'lon' ? 'var(--color-vegetation)' : 'var(--accent)' }}
+                >
+                  {copiedField === 'lon' ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedField === 'lon' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
             </div>
 
             <div className="mt-2 text-[10px]" style={{ color: 'var(--text-faint)' }}>
